@@ -196,10 +196,12 @@ details summary{cursor:pointer;font-weight:700}
 <video id="vid" muted playsinline preload="auto" class="hidden"></video>
 
 <script type="module">
-const VERSION = '0.1';
-const TV_VER = '1.5.0';
+const VERSION = '0.2';
+const TV_VER = '0.10.21';   // long-established release (widely used on iPhone Safari)
 const CDN = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${TV_VER}`;
 const MODEL_URL = 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task';
+// same model file mirrored on jsdelivr (used when Google storage is unreachable)
+const MODEL_URL_ALT = 'https://cdn.jsdelivr.net/npm/@yosefsabag/mediapipe-pose@0.5.3/assets/pose_landmarker_full.task';
 const HIST_KEY = 'jgm-history-v1';
 const RATE = 1;            // max playback speed while analysing (lowered automatically on slow phones)
 const MAX_SIDE = 720;      // analysis resolution
@@ -222,19 +224,52 @@ const $$ = s => [...document.querySelectorAll(s)];
 $('#verLabel').textContent = 'v' + VERSION;
 
 /* ================= pose engine ================= */
-let landmarkerP = null;
+let landmarkerP = null, engineMsg = '분석 엔진 준비 중…';
+function engineStatus(msg, cls) {
+  engineMsg = msg;
+  const c = $('#engineChip'); c.textContent = msg; c.className = 'chip' + (cls ? ' ' + cls : '');
+  if ($('#analyze').classList.contains('on') && !cls) $('#anaMsg').textContent = msg;
+}
+function withTimeout(p, ms, label) {
+  return Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error(label + ' 시간 초과')), ms))]);
+}
+async function fetchModel(url) {
+  const r = await withTimeout(fetch(url), 20000, '모델 연결');
+  if (!r.ok) throw new Error('모델 HTTP ' + r.status);
+  const total = +r.headers.get('content-length') || 9.4e6;
+  if (!r.body || !r.body.getReader) return new Uint8Array(await r.arrayBuffer());
+  const rd = r.body.getReader(), chunks = []; let got = 0;
+  for (;;) {
+    const { done, value } = await withTimeout(rd.read(), 30000, '모델 다운로드');
+    if (done) break;
+    chunks.push(value); got += value.length;
+    engineStatus(`모델 내려받는 중… ${(got / 1e6).toFixed(1)} / ${(total / 1e6).toFixed(1)}MB`);
+  }
+  const buf = new Uint8Array(got); let o = 0; for (const c of chunks) { buf.set(c, o); o += c.length; }
+  return buf;
+}
 function getLandmarker() {
   if (landmarkerP) return landmarkerP;
   landmarkerP = (async () => {
-    const { FilesetResolver, PoseLandmarker } = await import(CDN + '/vision_bundle.mjs');
-    const fs = await FilesetResolver.forVisionTasks(CDN + '/wasm');
-    const opts = d => ({ baseOptions: { modelAssetPath: MODEL_URL, delegate: d }, runningMode: 'VIDEO', numPoses: 1,
-                         minPoseDetectionConfidence: 0.4, minPosePresenceConfidence: 0.4, minTrackingConfidence: 0.4 });
-    try { return await PoseLandmarker.createFromOptions(fs, opts('GPU')); }
-    catch (e) { console.warn('GPU failed, CPU fallback', e); return await PoseLandmarker.createFromOptions(fs, opts('CPU')); }
+    engineStatus('엔진 라이브러리 불러오는 중…');
+    const { FilesetResolver, PoseLandmarker } = await withTimeout(import(CDN + '/vision_bundle.mjs'), 60000, '라이브러리');
+    const fs = await withTimeout(FilesetResolver.forVisionTasks(CDN + '/wasm'), 30000, '엔진 파일');
+    let model = null, lastErr;
+    for (const u of [MODEL_URL, MODEL_URL_ALT]) { try { model = await fetchModel(u); break; } catch (e) { lastErr = e; console.warn('model', u, e); } }
+    if (!model) throw lastErr;
+    const opts = d => ({ baseOptions: { modelAssetBuffer: model, delegate: d }, runningMode: 'VIDEO', numPoses: 1,
+      minPoseDetectionConfidence: 0.4, minPosePresenceConfidence: 0.4, minTrackingConfidence: 0.4 });
+    try {
+      engineStatus('엔진 초기화 중 (그래픽 가속)…');
+      return await withTimeout(PoseLandmarker.createFromOptions(fs, opts('GPU')), 25000, '그래픽 가속');
+    } catch (e) {
+      console.warn('GPU failed, CPU fallback', e);
+      engineStatus('엔진 초기화 중 (일반 모드)…');
+      return await withTimeout(PoseLandmarker.createFromOptions(fs, opts('CPU')), 60000, '엔진 초기화');
+    }
   })();
-  landmarkerP.then(() => { const c = $('#engineChip'); c.textContent = '분석 엔진 준비 완료'; c.className = 'chip ok'; })
-    .catch(e => { console.error(e); landmarkerP = null; const c = $('#engineChip'); c.textContent = '엔진 준비 실패 · 인터넷 연결 후 다시'; c.className = 'chip err'; });
+  landmarkerP.then(() => engineStatus('분석 엔진 준비 완료', 'ok'))
+    .catch(e => { console.error(e); landmarkerP = null; engineStatus('엔진 준비 실패: ' + (e && e.message || e), 'err'); });
   return landmarkerP;
 }
 getLandmarker();
@@ -266,10 +301,10 @@ async function startAnalysis(file, source) {
   cancelled = false;
   show('analyze');
   $('#anaBar').style.width = '0%';
-  $('#anaMsg').textContent = '분석 엔진 준비 중…';
+  $('#anaMsg').textContent = engineMsg;
   let lm;
   try { lm = await getLandmarker(); }
-  catch (e) { alert('분석 엔진을 불러오지 못했습니다. 처음 한 번은 인터넷 연결이 필요합니다.'); show('home'); return; }
+  catch (e) { alert('분석 엔진을 불러오지 못했습니다.\n' + (e && e.message || e) + '\n처음 한 번은 인터넷 연결이 필요합니다. 홈 화면의 표시를 캡처해 보내 주세요.'); show('home'); return; }
   if (S && S.url) URL.revokeObjectURL(S.url);
   const url = URL.createObjectURL(file);
   vid.src = url;
@@ -539,6 +574,7 @@ async function renderResult() {
   const w = [];
   if (M.edge.length) w.push('몸 일부가 화면 밖으로 나가거나 가려진 장면이 있습니다(' + [...new Set(M.edge)].map(k => PH_NAME[k]).join(', ') + '). 판정이 부정확할 수 있습니다.');
   if (S.duration < 1.5) w.push('영상이 너무 짧습니다.');
+  if (S.F[S.K.addr].t - S.F[0].t < 0.25) w.push('영상이 스윙을 시작한 뒤부터 찍혀 어드레스 장면이 없습니다. 어드레스 1~2초 전부터 찍어 주세요.');
   if (S.K.manual) w.push('스윙 장면을 자동으로 정확히 찾지 못했습니다. 장면 탭마다 ◀ ▶ 로 어드레스·탑·임팩트·피니시를 맞춰 주세요.');
   $('#warnBox').innerHTML = w.map(x => `<div class="warn">⚠️ ${x}</div>`).join('');
   // tempo

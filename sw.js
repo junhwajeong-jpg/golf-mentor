@@ -1,12 +1,12 @@
 // Jun's Golf Mentor service worker
-const VERSION = '0.1';
+const VERSION = '0.2';
 const CACHE = 'jgm-' + VERSION;
 const CORE = ['./', './index.html', './manifest.json', './icon-192.png', './icon-512.png', './apple-touch-icon.png'];
 // analysis engine files (CDN + model) are cached on first use so the app works offline afterwards
-const RUNTIME = 'jgm-engine-1.5.0';
+const RUNTIME = 'jgm-engine-0.10.21';
 
 self.addEventListener('install', e => {
-  e.waitUntil(caches.open(CACHE).then(c => c.addAll(CORE)));
+  e.waitUntil(caches.open(CACHE).then(c => c.addAll(CORE)).then(() => self.skipWaiting()));
 });
 self.addEventListener('activate', e => {
   e.waitUntil(caches.keys().then(keys => Promise.all(keys.filter(k => k !== CACHE && k !== RUNTIME).map(k => caches.delete(k))))
@@ -25,7 +25,7 @@ self.addEventListener('fetch', e => {
       const hit = await c.match(e.request);
       if (hit) return hit;
       const res = await fetch(e.request);
-      if (res.ok || res.type === 'opaque') c.put(e.request, res.clone());
+      if (res.ok && res.type !== 'opaque') c.put(e.request, res.clone());   // never cache opaque responses
       return res;
     }));
     return;
