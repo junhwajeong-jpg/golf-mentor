@@ -20,6 +20,8 @@
   --safe-t:env(safe-area-inset-top); --safe-b:env(safe-area-inset-bottom);
 }
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html{touch-action:manipulation}
+button,.btn,.tabs,.nudge,.seg{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;touch-action:manipulation}
 html,body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Apple SD Gothic Neo","Noto Sans KR",sans-serif;}
 body{padding:calc(var(--safe-t) + 8px) 14px calc(var(--safe-b) + 20px);max-width:560px;margin:0 auto}
 h1{font-size:22px;margin:6px 0 2px;letter-spacing:-.3px}
@@ -66,7 +68,14 @@ ol.steps li.run i{animation:spin 1s linear infinite;display:inline-block}
 .viewer{position:relative}
 #viewCanvas{width:100%;border-radius:14px;background:#000;display:block}
 .nudge{display:flex;justify-content:space-between;align-items:center;margin-top:6px}
-.nudge button{border:1px solid var(--line);background:var(--panel2);color:var(--text);border-radius:10px;width:64px;height:42px;font-size:20px}
+.nudge button{border:1px solid var(--line);background:var(--panel2);color:var(--text);border-radius:12px;width:76px;height:52px;font-size:22px}
+.nudge button:active{background:var(--accent);color:#06150c}
+#scrub{width:100%;margin:10px 0 2px;accent-color:var(--accent2);height:28px}
+.toast{position:fixed;left:50%;bottom:calc(var(--safe-b) + 30px);transform:translateX(-50%);background:var(--accent);color:#06150c;font-weight:800;padding:12px 20px;border-radius:99px;z-index:9;box-shadow:0 6px 20px rgba(0,0,0,.4)}
+.hist{cursor:pointer}
+.hdet{font-size:13px;line-height:1.6;padding:4px 0 10px 64px;color:var(--muted)}
+.hdet b{color:var(--text)}
+.hist.new{background:rgba(95,211,141,.12);border-radius:10px}
 .legend{font-size:12px;color:var(--muted);display:flex;gap:10px;flex-wrap:wrap;margin-top:6px}
 .legend i{display:inline-block;width:14px;height:3px;vertical-align:middle;margin-right:4px}
 .tempo{display:flex;height:30px;border-radius:9px;overflow:hidden;font-size:12px;font-weight:700}
@@ -174,13 +183,14 @@ details summary{cursor:pointer;font-weight:700}
       <span class="sub" id="frameInfo"></span>
       <button id="nextF">▶</button>
     </div>
+    <input type="range" id="scrub" min="0" max="1" step="1" value="0" aria-label="장면 위치">
     <div class="legend">
       <span><i style="background:#ffd400"></i>내 자세</span>
       <span><i style="background:#ffffff;opacity:.8"></i>기준 자세</span>
       <span><i style="background:var(--pink)"></i>어드레스 머리 높이</span>
       <label style="margin-left:auto"><input type="checkbox" id="ghostChk" checked> 기준 겹쳐보기</label>
     </div>
-    <div class="sub" style="margin-top:4px">장면이 어긋나면 ◀ ▶ 로 맞추면 판정이 다시 계산됩니다.</div>
+    <div class="sub" style="margin-top:4px">장면이 어긋나면 ◀ ▶ (길게 누르면 연속 이동) 또는 막대를 밀어 맞추세요. 손을 떼면 판정이 다시 계산됩니다.</div>
   </div>
 
   <div class="card">
@@ -219,7 +229,7 @@ details summary{cursor:pointer;font-weight:700}
 <video id="vid" muted playsinline preload="auto"></video>
 
 <script type="module">
-const VERSION = '0.3.1';
+const VERSION = '0.3.2';
 const TV_VER = '0.10.21';   // long-established release (widely used on iPhone Safari)
 const CDN = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${TV_VER}`;
 const MODEL_URL = 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task';
@@ -670,7 +680,7 @@ const PH_NAME = { addr: '어드레스', top: '백스윙 탑', imp: '임팩트', 
 
 async function grabFrame(t, sc = 1) {
   vid.pause();
-  if (Math.abs(vid.currentTime - t) > 0.0005) { vid.currentTime = t; await once(vid, 'seeked'); }
+  if (Math.abs(vid.currentTime - t) > 0.0005) { vid.currentTime = t; try { await onceT(vid, 'seeked', 3000, '장면 이동'); } catch (e) { console.warn(e); } }
   const c = document.createElement('canvas'); c.width = Math.round(S.W * sc); c.height = Math.round(S.H * sc);
   c.getContext('2d').drawImage(vid, 0, 0, c.width, c.height);
   return c;
@@ -728,19 +738,50 @@ async function drawPhase(k) {
   drawSkel(ctx, fr.P, '#ffd400', lw);
   ctx.fillStyle = '#ff5fd2'; ctx.beginPath(); ctx.arc(fr.P[0][0], fr.P[0][1], lw * 1.8, 0, 7); ctx.fill();
   $('#frameInfo').textContent = `${PH_NAME[k]} · ${fr.t.toFixed(2)}초`;
+  const [lo, hi] = phaseBounds(k), sc = $('#scrub'); sc.min = lo; sc.max = hi; sc.value = i;
 }
 $$('#phaseTabs button').forEach(b => b.onclick = () => drawPhase(b.dataset.k));
 $('#ghostChk').onchange = () => drawPhase(curPhase);
-function nudge(d) {
-  const order = ['addr', 'top', 'imp', 'fin'], k = curPhase, idx = order.indexOf(k);
-  let v = S.K[k] + d;
-  const lo = idx > 0 ? S.K[order[idx - 1]] + 1 : 0, hi = idx < 3 ? S.K[order[idx + 1]] - 1 : S.F.length - 1;
-  v = Math.max(lo, Math.min(hi, v));
-  if (v === S.K[k]) return;
-  S.K[k] = v; recompute(); renderResult();
+function phaseBounds(k) {
+  const order = ['addr', 'top', 'imp', 'fin'], idx = order.indexOf(k);
+  return [idx > 0 ? S.K[order[idx - 1]] + 1 : 0, idx < 3 ? S.K[order[idx + 1]] - 1 : S.F.length - 1];
 }
-$('#prevF').onclick = () => nudge(-1);
-$('#nextF').onclick = () => nudge(1);
+let drawing = false, drawPending = false, dirty = false;
+async function scheduleDraw() {
+  if (drawing) { drawPending = true; return; }
+  drawing = true;
+  do { drawPending = false; await drawPhase(curPhase); } while (drawPending);
+  drawing = false;
+}
+function setKey(v) {
+  const [lo, hi] = phaseBounds(curPhase);
+  v = Math.max(lo, Math.min(hi, v));
+  if (v === S.K[curPhase]) return false;
+  S.K[curPhase] = v; dirty = true;
+  $('#frameInfo').textContent = `${PH_NAME[curPhase]} · ${S.F[v].t.toFixed(2)}초`;
+  scheduleDraw();
+  return true;
+}
+async function commitKeys() {
+  if (!dirty) return; dirty = false;
+  while (drawing) await sleep(30);
+  recompute(); renderResult();
+}
+function holdButton(btn, d) {
+  let t1 = null, t2 = null;
+  const stop = () => { if (t1 === null && t2 === null) return; clearTimeout(t1); clearInterval(t2); t1 = t2 = null; commitKeys(); };
+  btn.addEventListener('pointerdown', e => {
+    e.preventDefault(); btn.setPointerCapture && btn.setPointerCapture(e.pointerId);
+    setKey(S.K[curPhase] + d);
+    t1 = setTimeout(() => { t2 = setInterval(() => { if (!setKey(S.K[curPhase] + d)) stop(); }, 90); }, 350);
+  });
+  ['pointerup', 'pointercancel', 'lostpointercapture'].forEach(ev => btn.addEventListener(ev, stop));
+  btn.addEventListener('contextmenu', e => e.preventDefault());
+}
+holdButton($('#prevF'), -1);
+holdButton($('#nextF'), 1);
+$('#scrub').addEventListener('input', e => setKey(+e.target.value));
+$('#scrub').addEventListener('change', () => commitKeys());
 
 function drawGraph() {
   const c = $('#graph'), dpr = window.devicePixelRatio || 1;
@@ -759,29 +800,58 @@ function drawGraph() {
 
 /* ================= history ================= */
 function loadHist() { try { return JSON.parse(localStorage.getItem(HIST_KEY) || '[]'); } catch (e) { return []; } }
+function toast(msg) { const t = document.createElement('div'); t.className = 'toast'; t.textContent = msg; document.body.appendChild(t); setTimeout(() => t.remove(), 1800); }
+function storeHist(h) {
+  // if storage is full, drop pictures of the oldest records first, then the oldest records
+  for (let tries = 0; tries < 60; tries++) {
+    try { localStorage.setItem(HIST_KEY, JSON.stringify(h)); return true; }
+    catch (e) {
+      const old = [...h].reverse().find(r => r.thumb);
+      if (old && h.indexOf(old) > 0) delete old.thumb; else if (h.length > 1) h.pop(); else throw e;
+    }
+  }
+  return false;
+}
 $('#saveBtn').onclick = async () => {
-  const screen = {};
-  $$('[data-s]').forEach(i => { if (i.value.trim()) screen[i.dataset.s] = parseFloat(i.value); });
-  const fr = S.F[S.K.top];
-  const img = await grabFrame(fr.t);
-  const th = document.createElement('canvas'); const s = 160 / Math.max(S.W, S.H);
-  th.width = Math.round(S.W * s); th.height = Math.round(S.H * s); th.getContext('2d').drawImage(img, 0, 0, th.width, th.height);
-  const rec = { date: S.date, ref: S.refKey, score: S.J.score, tempo: +S.M.tempo.toFixed(2),
-    items: S.J.items.map(x => ({ k: x.key, g: x.g })), screen, thumb: th.toDataURL('image/jpeg', 0.6),
-    m: { headTopDy: +S.M.headTopDy.toFixed(1), headImpDy: +S.M.headImpDy.toFixed(1), hipImpDx: +S.M.hipImpDx.toFixed(1), spineDelta: +S.M.spineDelta.toFixed(1) } };
-  const h = loadHist(); h.unshift(rec); while (h.length > 40) h.pop();
-  try { localStorage.setItem(HIST_KEY, JSON.stringify(h)); $('#saveBtn').textContent = '저장됨 ✓'; setTimeout(() => $('#saveBtn').textContent = '기록 저장', 1500); }
-  catch (e) { alert('저장 공간이 부족해 기록을 저장하지 못했습니다.'); }
+  const btn = $('#saveBtn'); if (btn.disabled) return;
+  btn.disabled = true; btn.textContent = '저장 중…';
+  try {
+    const screen = {};
+    $$('input[data-s]').forEach(i => { const v = parseFloat(i.value); if (i.value.trim() && !isNaN(v)) screen[i.dataset.s] = v; });
+    // thumbnail from the picture already on screen (no video seek needed)
+    const src = $('#viewCanvas'); const th = document.createElement('canvas'); const sc = 160 / Math.max(src.width, src.height);
+    th.width = Math.max(1, Math.round(src.width * sc)); th.height = Math.max(1, Math.round(src.height * sc));
+    th.getContext('2d').drawImage(src, 0, 0, th.width, th.height);
+    let thumb = ''; try { thumb = th.toDataURL('image/jpeg', 0.6); } catch (e) { console.warn(e); }
+    const rec = { id: Date.now(), date: S.date, ref: S.refKey, score: S.J.score, tempo: +S.M.tempo.toFixed(2),
+      items: S.J.items.map(x => ({ k: x.key, g: x.g, n: x.name, v: x.val })), screen, thumb,
+      m: { headTopDy: +S.M.headTopDy.toFixed(1), headImpDy: +S.M.headImpDy.toFixed(1), hipImpDx: +S.M.hipImpDx.toFixed(1), spineDelta: +S.M.spineDelta.toFixed(1) } };
+    const h = loadHist(); h.unshift(rec); while (h.length > 40) h.pop();
+    if (!storeHist(h)) throw new Error('저장 공간 부족');
+    newId = rec.id;
+    toast('기록을 저장했습니다');
+    $$('input[data-s]').forEach(i => i.value = '');
+    setTimeout(() => { show('home'); renderHistory(); const el = $('#histCard'); el && el.scrollIntoView({ behavior: 'smooth' }); }, 500);
+  } catch (e) {
+    console.error(e);
+    alert('기록을 저장하지 못했습니다.\n' + (e && e.message || e) + '\n(사파리 개인정보 보호 브라우징에서는 저장이 안 될 수 있습니다)');
+  } finally { btn.disabled = false; btn.textContent = '기록 저장'; }
 };
+let newId = 0;
+const SCREEN_LABEL = { dist: ['비거리', 'm'], ballSpeed: ['볼스피드', 'm/s'], launch: ['발사각', '°'], spin: ['백스핀', 'rpm'], side: ['좌우각', '°'], clubSpeed: ['클럽스피드', 'm/s'] };
 function renderHistory() {
   const h = loadHist(), el = $('#histList');
   if (!h.length) { el.textContent = '아직 기록이 없습니다.'; return; }
-  el.innerHTML = h.slice(0, 15).map(r => {
+  const col = g => g === 2 ? 'var(--good)' : g === 1 ? 'var(--warn)' : g === 0 ? 'var(--bad)' : 'var(--muted)';
+  el.innerHTML = h.slice(0, 20).map((r, idx) => {
     const d = new Date(r.date), sc = r.screen && r.screen.dist ? ` · ${r.screen.dist}m` : '';
     const bad = (r.items || []).filter(x => x.g === 0).length;
-    return `<div class="hist"><img src="${r.thumb}"><div><div style="color:var(--text);font-weight:700">${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}</div>
-      <div>${REFS[r.ref] ? REFS[r.ref].label : ''} · 템포 ${r.tempo}:1${sc}${bad ? ` · 빨간 항목 ${bad}개` : ''}</div></div><div class="s">${r.score}</div></div>`;
+    const det = (r.items || []).map(x => `<div><span style="color:${col(x.g)}">●</span> <b>${x.n || x.k}</b>${x.v ? ' — ' + x.v : ''}</div>`).join('')
+      + (r.screen && Object.keys(r.screen).length ? '<div style="margin-top:4px">스크린: ' + Object.entries(r.screen).map(([k, v]) => SCREEN_LABEL[k] ? `${SCREEN_LABEL[k][0]} ${v}${SCREEN_LABEL[k][1]}` : `${k} ${v}`).join(' · ') + '</div>' : '');
+    return `<div class="hist${r.id && r.id === newId ? ' new' : ''}" data-i="${idx}">${r.thumb ? `<img src="${r.thumb}">` : '<img>'}<div><div style="color:var(--text);font-weight:700">${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}</div>
+      <div>${REFS[r.ref] ? REFS[r.ref].label : ''} · 템포 ${r.tempo}:1${sc}${bad ? ` · 빨간 항목 ${bad}개` : ''}</div></div><div class="s">${r.score}</div></div><div class="hdet hidden" data-d="${idx}">${det}</div>`;
   }).join('');
+  $$('#histList .hist').forEach(row => row.onclick = () => { const d = $(`#histList [data-d="${row.dataset.i}"]`); d.classList.toggle('hidden'); });
 }
 renderHistory();
 
