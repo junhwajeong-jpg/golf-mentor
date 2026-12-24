@@ -219,7 +219,7 @@ details summary{cursor:pointer;font-weight:700}
 <video id="vid" muted playsinline preload="auto"></video>
 
 <script type="module">
-const VERSION = '0.3';
+const VERSION = '0.3.1';
 const TV_VER = '0.10.21';   // long-established release (widely used on iPhone Safari)
 const CDN = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${TV_VER}`;
 const MODEL_URL = 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task';
@@ -407,16 +407,18 @@ async function startAnalysis(file, source) {
   await renderResult();
 }
 
+let tsClock = 0;   // engine timestamp (ms), never goes back
 function runFrames(lm, ac) {
   const actx = ac.getContext('2d');
   const frames = [];
-  let lastTs = -1, ema = 0;
+  let ema = 0, runBase = tsClock + 1;
   const D = vid.duration;
   const detect = (mt, synthetic) => {
     const c0 = performance.now();
     wctx.drawImage(vid, 0, 0, work.width, work.height);
-    let ts = synthetic ? lastTs + 33 : Math.max(lastTs + 1, Math.round(mt * 1000)); lastTs = ts;
-    const r = lm.detectForVideo(work, ts);
+    // the engine needs ever-increasing timestamps for its whole life (also across analyses)
+    tsClock = synthetic ? tsClock + 33 : Math.max(tsClock + 1, runBase + Math.round(mt * 1000));
+    const r = lm.detectForVideo(work, tsClock);
     const ms = performance.now() - c0; ema = ema ? ema * 0.8 + ms * 0.2 : ms;
     const l = r.landmarks && r.landmarks[0];
     frames.push({ t: mt, p: l ? l.map(q => [q.x, q.y, q.visibility ?? 1]) : null });
@@ -429,6 +431,7 @@ function runFrames(lm, ac) {
     step('read', 'run', '첫 장면 준비 중…');
     vid.pause(); await seekTo(0);
     detect(0, true); frames.length = 0; ema = 0; detect(0, true);
+    runBase = tsClock + 1;
     // playback pass: fast, may skip frames on slow phones
     let played = false;
     if ('requestVideoFrameCallback' in HTMLVideoElement.prototype) {

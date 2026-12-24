@@ -1,5 +1,5 @@
 // Jun's Golf Mentor service worker
-const VERSION = '0.3';
+const VERSION = '0.3.1';
 const CACHE = 'jgm-' + VERSION;
 const CORE = ['./', './index.html', './manifest.json', './icon-192.png', './icon-512.png', './apple-touch-icon.png'];
 // analysis engine files (CDN + model) are cached on first use so the app works offline afterwards
