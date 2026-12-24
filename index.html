@@ -42,6 +42,20 @@ ul.guide{margin:6px 0 0;padding-left:18px;color:var(--muted);font-size:13.5px;li
 #anaCanvas{width:100%;border-radius:14px;background:#000;display:block}
 .bar{height:10px;background:var(--panel2);border-radius:99px;overflow:hidden;margin:10px 0 4px}
 .bar i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--accent),var(--accent2));transition:width .2s}
+.bar.big{height:16px}
+.pctrow{display:flex;justify-content:space-between;font-size:13px;color:var(--muted);margin-bottom:8px}
+.pctrow b{color:var(--text);font-size:15px}
+ol.steps{list-style:none;padding:0;margin:8px 0 12px}
+ol.steps li{display:flex;gap:10px;align-items:flex-start;padding:7px 0;font-size:14px;color:var(--muted);border-top:1px solid var(--line)}
+ol.steps li:first-child{border-top:0}
+ol.steps li i{font-style:normal;width:20px;text-align:center;flex:none}
+ol.steps li.run{color:var(--text);font-weight:700}
+ol.steps li.done{color:var(--good)}
+ol.steps li.fail{color:var(--bad)}
+ol.steps li small{display:block;font-weight:500;color:var(--muted);font-size:12.5px;margin-top:2px}
+ol.steps li.run i{animation:spin 1s linear infinite;display:inline-block}
+@keyframes spin{to{transform:rotate(360deg)}}
+#vid{position:fixed;left:0;bottom:0;width:2px;height:2px;opacity:.01;pointer-events:none}
 .score{display:flex;gap:14px;align-items:center}
 .ring{width:84px;height:84px;flex:none;position:relative}
 .ring svg{transform:rotate(-90deg)}
@@ -119,9 +133,18 @@ details summary{cursor:pointer;font-weight:700}
 
 <!-- ============ ANALYZE ============ -->
 <section id="analyze" class="screen">
-  <h1>분석 중…</h1>
-  <div class="sub" id="anaMsg">영상을 읽고 있습니다</div>
-  <div class="bar"><i id="anaBar"></i></div>
+  <h1>분석 중</h1>
+  <div class="bar big" style="margin-top:12px"><i id="anaBar"></i></div>
+  <div class="pctrow"><b id="anaPct">0%</b><span id="anaTime">0초 경과</span></div>
+  <ol class="steps" id="steps">
+    <li data-s="engine"><i>○</i><div>분석 엔진 준비<small></small></div></li>
+    <li data-s="open"><i>○</i><div>영상 열기<small></small></div></li>
+    <li data-s="read"><i>○</i><div>자세 읽기<small></small></div></li>
+    <li data-s="fill"><i>○</i><div>스윙 구간 정밀 분석<small></small></div></li>
+    <li data-s="judge"><i>○</i><div>장면 찾기 · 판정<small></small></div></li>
+  </ol>
+  <div id="stallBox"></div>
+  <div class="sub hidden" id="anaMsg"></div>
   <canvas id="anaCanvas"></canvas>
   <button class="btn alt small" id="cancelBtn">취소</button>
 </section>
@@ -193,18 +216,19 @@ details summary{cursor:pointer;font-weight:700}
   </div>
 </section>
 
-<video id="vid" muted playsinline preload="auto" class="hidden"></video>
+<video id="vid" muted playsinline preload="auto"></video>
 
 <script type="module">
-const VERSION = '0.2';
+const VERSION = '0.3';
 const TV_VER = '0.10.21';   // long-established release (widely used on iPhone Safari)
 const CDN = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${TV_VER}`;
 const MODEL_URL = 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task';
 // same model file mirrored on jsdelivr (used when Google storage is unreachable)
 const MODEL_URL_ALT = 'https://cdn.jsdelivr.net/npm/@yosefsabag/mediapipe-pose@0.5.3/assets/pose_landmarker_full.task';
 const HIST_KEY = 'jgm-history-v1';
-const RATE = 1;            // max playback speed while analysing (lowered automatically on slow phones)
-const MAX_SIDE = 720;      // analysis resolution
+const RATE = 3;            // max playback speed while analysing
+const READ_BUDGET = 12;    // seconds: the first pass never takes longer; skipped frames are filled in only around the swing
+const MAX_SIDE = 540;      // analysis resolution (model input is 256px)
 
 /* ---------- reference swings: posture values measured from the side-view reference videos (iron / driver).
    tempo uses the widely cited tour average 3:1 because the reference clips are edited slow motion. ---------- */
@@ -212,7 +236,7 @@ const REFS = /*REFS_START*/{"iron":{"label":"아이언","tempo":3.0,"headTopDy":
 
 /* ---------- judgement thresholds: |user - ref| ---------- */
 const TH = {
-  tempo:     {warn:0.4, bad:0.8},
+  tempo:     {warn:1.0, bad:1.5},   // measured from hand movement only, so kept loose
   headTopUp: {warn:10, bad:20},   // % of torso length
   headImp:   {warn:10, bad:20},
   hipImp:    {warn:12, bad:22},
@@ -224,11 +248,11 @@ const $$ = s => [...document.querySelectorAll(s)];
 $('#verLabel').textContent = 'v' + VERSION;
 
 /* ================= pose engine ================= */
-let landmarkerP = null, engineMsg = '분석 엔진 준비 중…';
+let landmarkerP = null, engineMsg = '분석 엔진 준비 중…', engineMode = '';
 function engineStatus(msg, cls) {
   engineMsg = msg;
   const c = $('#engineChip'); c.textContent = msg; c.className = 'chip' + (cls ? ' ' + cls : '');
-  if ($('#analyze').classList.contains('on') && !cls) $('#anaMsg').textContent = msg;
+  if ($('#analyze').classList.contains('on') && !cls && curStep === 'engine') step('engine', 'run', msg);
 }
 function withTimeout(p, ms, label) {
   return Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error(label + ' 시간 초과')), ms))]);
@@ -261,11 +285,11 @@ function getLandmarker() {
       minPoseDetectionConfidence: 0.4, minPosePresenceConfidence: 0.4, minTrackingConfidence: 0.4 });
     try {
       engineStatus('엔진 초기화 중 (그래픽 가속)…');
-      return await withTimeout(PoseLandmarker.createFromOptions(fs, opts('GPU')), 25000, '그래픽 가속');
+      const r = await withTimeout(PoseLandmarker.createFromOptions(fs, opts('GPU')), 25000, '그래픽 가속'); engineMode = 'GPU'; return r;
     } catch (e) {
       console.warn('GPU failed, CPU fallback', e);
       engineStatus('엔진 초기화 중 (일반 모드)…');
-      return await withTimeout(PoseLandmarker.createFromOptions(fs, opts('CPU')), 60000, '엔진 초기화');
+      const r = await withTimeout(PoseLandmarker.createFromOptions(fs, opts('CPU')), 60000, '엔진 초기화'); engineMode = 'CPU'; return r;
     }
   })();
   landmarkerP.then(() => engineStatus('분석 엔진 준비 완료', 'ok'))
@@ -296,32 +320,89 @@ $('#cancelBtn').onclick = () => { cancelled = true; vid.pause(); show('home'); }
 $('#homeBtn').onclick = () => { show('home'); renderHistory(); };
 
 function once(el, ev) { return new Promise(r => el.addEventListener(ev, r, { once: true })); }
+function onceT(el, ev, ms, label) { return withTimeout(once(el, ev), ms, label); }
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+/* ---------- progress UI ---------- */
+let curStep = '', lastBeat = 0, t0 = 0, tick = null, stepT = {};
+const ICON = { wait: '○', run: '◐', done: '✓', fail: '✕' };
+function step(name, state, detail) {
+  const li = $(`#steps li[data-s="${name}"]`);
+  if (state === 'run' && curStep !== name) { if (curStep && stepT[curStep] && !stepT[curStep].end) stepT[curStep].end = performance.now(); stepT[name] = { start: performance.now() }; }
+  if (state === 'done' && stepT[name]) stepT[name].end = performance.now();
+  if (state === 'run') curStep = name;
+  li.className = state; li.querySelector('i').textContent = ICON[state];
+  if (detail !== undefined) li.querySelector('small').textContent = detail;
+  lastBeat = performance.now();
+}
+function progress(p) { const v = Math.max(0, Math.min(100, p)); $('#anaBar').style.width = v.toFixed(0) + '%'; $('#anaPct').textContent = v.toFixed(0) + '%'; lastBeat = performance.now(); }
+const STEP_NAME = { engine: '분석 엔진 준비', open: '영상 열기', read: '자세 읽기', fill: '스윙 구간 정밀 분석', judge: '장면 찾기·판정' };
+function startTicker() {
+  t0 = performance.now(); lastBeat = t0; stepT = {}; curStep = '';
+  $$('#steps li').forEach(li => { li.className = ''; li.querySelector('i').textContent = ICON.wait; li.querySelector('small').textContent = ''; });
+  $('#stallBox').innerHTML = ''; progress(0);
+  clearInterval(tick);
+  tick = setInterval(() => {
+    const sec = (performance.now() - t0) / 1000;
+    $('#anaTime').textContent = sec.toFixed(0) + '초 경과';
+    const idle = (performance.now() - lastBeat) / 1000;
+    $('#stallBox').innerHTML = idle > 10 ? `<div class="warn">⚠️ "${STEP_NAME[curStep] || ''}" 단계에서 ${idle.toFixed(0)}초째 진행이 없습니다. 조금 더 기다리거나 취소 후 다시 시도해 주세요.<br><span style="font-size:12px;opacity:.8">진단: ${diag()}</span></div>` : '';
+  }, 500);
+}
+function stopTicker() { clearInterval(tick); }
+function diag() { return `엔진 ${engineMode || '-'} · 영상 상태 ${vid.readyState} · 위치 ${vid.currentTime.toFixed(2)}/${(vid.duration || 0).toFixed(1)}초 · ${vid.paused ? '정지' : '재생'}`; }
+
+async function openVideo(url) {
+  vid.src = url; vid.muted = true; vid.playsInline = true; vid.load();
+  await onceT(vid, 'loadedmetadata', 15000, '영상 정보 읽기');
+  // iPhone Safari does not load frame data until playback starts
+  if (vid.readyState < 2) {
+    try { await withTimeout(vid.play(), 5000, '영상 재생'); } catch (e) { console.warn('play', e); }
+    vid.pause();
+    for (let i = 0; i < 50 && vid.readyState < 2; i++) await sleep(100);
+  }
+  if (!vid.videoWidth) throw new Error('영상 화면을 읽을 수 없습니다 (지원하지 않는 형식)');
+}
 
 async function startAnalysis(file, source) {
   cancelled = false;
   show('analyze');
-  $('#anaBar').style.width = '0%';
-  $('#anaMsg').textContent = engineMsg;
-  let lm;
-  try { lm = await getLandmarker(); }
-  catch (e) { alert('분석 엔진을 불러오지 못했습니다.\n' + (e && e.message || e) + '\n처음 한 번은 인터넷 연결이 필요합니다. 홈 화면의 표시를 캡처해 보내 주세요.'); show('home'); return; }
-  if (S && S.url) URL.revokeObjectURL(S.url);
-  const url = URL.createObjectURL(file);
-  vid.src = url;
-  vid.muted = true; vid.playsInline = true;
-  await once(vid, 'loadedmetadata');
-  if (vid.readyState < 2) await once(vid, 'loadeddata');
-  const W = vid.videoWidth, H = vid.videoHeight;
-  const sc = Math.min(1, MAX_SIDE / Math.max(W, H));
-  work.width = Math.round(W * sc); work.height = Math.round(H * sc);
-  const ac = $('#anaCanvas'); ac.width = work.width; ac.height = work.height;
-  $('#anaMsg').textContent = '자세를 읽는 중… (영상 ' + vid.duration.toFixed(1) + '초)';
-  const frames = await runFrames(lm, ac);
-  if (cancelled) return;
-  S = { url, file, source, W: work.width, H: work.height, frames, refKey, duration: vid.duration, date: new Date().toISOString() };
-  window.__GM.session = S;
-  try { analyseSession(S); }
-  catch (e) { console.error(e); alert('스윙 장면을 찾지 못했습니다: ' + e.message + '\n촬영 조건을 확인해 주세요.'); show('home'); return; }
+  startTicker();
+  try {
+    // 1) engine
+    step('engine', 'run', engineMsg);
+    let lm;
+    try { lm = await getLandmarker(); }
+    catch (e) { step('engine', 'fail', String(e && e.message || e)); throw new Error('분석 엔진을 불러오지 못했습니다: ' + (e && e.message || e) + ' (처음 한 번은 인터넷 연결 필요)'); }
+    step('engine', 'done', engineMode === 'GPU' ? '그래픽 가속 사용' : '일반 모드'); progress(15);
+    // 2) open
+    step('open', 'run', '');
+    if (S && S.url) URL.revokeObjectURL(S.url);
+    const url = URL.createObjectURL(file);
+    await openVideo(url);
+    const W = vid.videoWidth, H = vid.videoHeight;
+    const sc = Math.min(1, MAX_SIDE / Math.max(W, H));
+    work.width = Math.round(W * sc); work.height = Math.round(H * sc);
+    const ac = $('#anaCanvas'); ac.width = work.width; ac.height = work.height;
+    step('open', 'done', `${vid.duration.toFixed(1)}초 · ${W}×${H}`); progress(18);
+    // 3-4) frames
+    const fr = await runFrames(lm, ac);
+    if (cancelled) return;
+    // 5) judge
+    step('judge', 'run', '');
+    S = { url, file, source, W: work.width, H: work.height, frames: fr.frames, refKey, duration: vid.duration, date: new Date().toISOString() };
+    analyseSession(S);
+    step('judge', 'done', ''); progress(100);
+    const sec = k => stepT[k] && stepT[k].end ? ((stepT[k].end - stepT[k].start) / 1000).toFixed(1) : '0';
+    S.timing = { total: ((performance.now() - t0) / 1000).toFixed(1), engine: sec('engine'), read: sec('read'), fill: sec('fill'), ms: fr.ms.toFixed(0), mode: engineMode };
+  } catch (e) {
+    console.error(e); stopTicker();
+    if (cancelled) return;
+    if (curStep) step(curStep, 'fail', String(e && e.message || e));
+    alert('분석을 마치지 못했습니다.\n' + (e && e.message || e) + '\n\n진단: ' + diag());
+    show('home'); return;
+  }
+  stopTicker();
   show('result');
   await renderResult();
 }
@@ -330,7 +411,7 @@ function runFrames(lm, ac) {
   const actx = ac.getContext('2d');
   const frames = [];
   let lastTs = -1, ema = 0;
-  const bar = $('#anaBar');
+  const D = vid.duration;
   const detect = (mt, synthetic) => {
     const c0 = performance.now();
     wctx.drawImage(vid, 0, 0, work.width, work.height);
@@ -340,46 +421,71 @@ function runFrames(lm, ac) {
     const l = r.landmarks && r.landmarks[0];
     frames.push({ t: mt, p: l ? l.map(q => [q.x, q.y, q.visibility ?? 1]) : null });
     actx.drawImage(work, 0, 0);
-    if (l) drawSkel(actx, l.map(q => [q.x * work.width, q.y * work.height]), '#ffd400', 4);
+    if (l) drawSkel(actx, l.map(q => [q.x * work.width, q.y * work.height]), '#ffd400', 3);
     return ms;
   };
-  const seekTo = async t => { vid.currentTime = t; await once(vid, 'seeked'); };
+  const seekTo = async t => { vid.currentTime = t; try { await onceT(vid, 'seeked', 4000, '장면 이동'); } catch (e) { console.warn(e); } };
   return (async () => {
-    // 1) warm-up on the first frame (first inference is slow)
+    step('read', 'run', '첫 장면 준비 중…');
     vid.pause(); await seekTo(0);
     detect(0, true); frames.length = 0; ema = 0; detect(0, true);
-    // 2) playback pass: fast, may skip frames on slow phones
+    // playback pass: fast, may skip frames on slow phones
+    let played = false;
     if ('requestVideoFrameCallback' in HTMLVideoElement.prototype) {
-      await new Promise(resolve => {
+      played = await new Promise(resolve => {
+        let started = false, done = false;
+        const finish = ok => { if (!done) { done = true; resolve(ok); } };
         const cb = (now, meta) => {
-          if (cancelled) return resolve();
+          if (done) return;                     // pass finished: later callbacks (e.g. from seeks) are ignored
+          if (cancelled) return finish(true);
+          started = true;
           detect(meta.mediaTime);
-          const want = Math.max(0.1, Math.min(RATE, (1000 / 30) / ema * 0.7));
-          if (Math.abs(vid.playbackRate - want) > 0.03) vid.playbackRate = want;
-          bar.style.width = Math.min(100, meta.mediaTime / vid.duration * 80).toFixed(0) + '%';
+          const want = Math.max(0.1, D / READ_BUDGET, Math.min(RATE, (1000 / 30) / ema * 0.7));
+          if (Math.abs(vid.playbackRate - want) > 0.05) vid.playbackRate = Math.min(RATE, want);
+          progress(18 + 57 * meta.mediaTime / D);
+          step('read', 'run', `${meta.mediaTime.toFixed(1)} / ${D.toFixed(1)}초 · ${frames.length}장 · ${ema.toFixed(0)}ms/장 · 약 ${Math.ceil((D - meta.mediaTime) / vid.playbackRate)}초 남음`);
           if (!vid.ended) vid.requestVideoFrameCallback(cb);
         };
         vid.requestVideoFrameCallback(cb);
-        vid.onended = () => setTimeout(resolve, 60);
-        vid.playbackRate = Math.max(0.1, Math.min(RATE, (1000 / 30) / ema * 0.7));
-        vid.play().catch(() => resolve());
+        vid.onended = () => setTimeout(() => finish(true), 60);
+        vid.playbackRate = Math.min(RATE, Math.max(0.1, D / READ_BUDGET, Math.min(RATE, (1000 / 30) / ema * 0.7)));
+        vid.play().catch(() => finish(false));
+        setTimeout(() => { if (!started) { vid.pause(); finish(false); } }, 8000);   // playback never started
       });
       vid.pause();
     }
-    // 3) fill skipped parts by seeking (every 1/30 s)
+    step('read', 'done', `${frames.length}장 (${played ? '재생 방식' : '건너뜀'})`);
+    // fill skipped frames, only inside the swing (from a rough scene search on what we have)
+    step('fill', 'run', '스윙 구간 찾는 중…');
     const dt = 1 / 30;
     frames.sort((x, y) => x.t - y.t);
+    let w0 = 0, w1 = D;
+    try {
+      const Fc = frames.filter(f => f.p).map(f => ({ t: f.t, P: f.p.map(q => [q[0] * work.width, q[1] * work.height]) }));
+      const K = detectPhases(Fc);
+      w0 = Math.max(0, Fc[K.addr].t - 0.4); w1 = Math.min(D, Fc[K.fin].t + 0.2);
+    } catch (e) {
+      console.warn('rough phases failed', e);
+      // fall back to the fastest change of hand height ± a margin
+      const Fv = frames.filter(f => f.p); let c = 0, best = -1;
+      for (let i = 1; i < Fv.length; i++) { const v = Math.abs((Fv[i].p[15][1] + Fv[i].p[16][1]) - (Fv[i - 1].p[15][1] + Fv[i - 1].p[16][1])) / Math.max(dt, Fv[i].t - Fv[i - 1].t); if (v > best) { best = v; c = Fv[i].t; } }
+      if (best > 0) { w0 = Math.max(0, c - 2.5); w1 = Math.min(D, c + 1.5); }
+    }
     const gaps = [];
-    const pts = [0, ...frames.map(f => f.t), vid.duration];
-    for (let i = 1; i < pts.length; i++) if (pts[i] - pts[i - 1] > dt * 1.6) for (let t = pts[i - 1] + dt; t < pts[i] - dt * 0.5; t += dt) gaps.push(t);
+    const pts = [w0 - dt, ...frames.map(f => f.t).filter(t => t >= w0 && t <= w1), w1 + dt];
+    for (let i = 1; i < pts.length; i++) if (pts[i] - pts[i - 1] > dt * 1.6) for (let t = pts[i - 1] + dt; t < pts[i] - dt * 0.5; t += dt) if (t >= 0 && t < D) gaps.push(t);
+    const f0 = performance.now();
     for (let i = 0; i < gaps.length && !cancelled; i++) {
       await seekTo(gaps[i]); detect(gaps[i], true);
-      bar.style.width = (80 + 20 * (i + 1) / gaps.length).toFixed(0) + '%';
-      if (i % 10 === 0) $('#anaMsg').textContent = `빠진 장면 보충 중… ${i + 1}/${gaps.length}`;
+      progress(75 + 22 * (i + 1) / gaps.length);
+      const left = (performance.now() - f0) / (i + 1) * (gaps.length - i - 1) / 1000;
+      step('fill', 'run', `${w0.toFixed(1)}~${w1.toFixed(1)}초 구간 · ${i + 1} / ${gaps.length}장 · 약 ${Math.ceil(left)}초 남음`);
     }
     frames.sort((x, y) => x.t - y.t);
-    bar.style.width = '100%';
-    return frames;
+    for (let i = frames.length - 1; i > 0; i--) if (Math.abs(frames[i].t - frames[i - 1].t) < 1e-3) frames.splice(i, 1);
+    step('fill', 'done', gaps.length ? `${gaps.length}장 보충` : '보충 필요 없음');
+    progress(97);
+    return { frames, ms: ema };
   })();
 }
 
@@ -411,8 +517,9 @@ function detectPhases(F) {
   const n = F.length, t = F.map(f => f.t);
   const wx = smooth(median5(F.map(f => (f.P[15][0] + f.P[16][0]) / 2)));
   const wy = smooth(median5(F.map(f => (f.P[15][1] + f.P[16][1]) / 2)));
+  // downswing = the fastest downward hand motion (walking or turning moves the hands sideways, not down)
   const sp = new Array(n).fill(0);
-  for (let i = 1; i < n - 1; i++) sp[i] = Math.hypot(wx[i + 1] - wx[i - 1], wy[i + 1] - wy[i - 1]) / Math.max(1e-3, t[i + 1] - t[i - 1]);
+  for (let i = 1; i < n - 1; i++) sp[i] = Math.max(0, wy[i + 1] - wy[i - 1]) / Math.max(1 / 240, t[i + 1] - t[i - 1]);
   const argmax = (a, lo, hi) => { let b = lo; for (let i = lo; i <= hi; i++) if (a[i] > a[b]) b = i; return b; };
   const argmin = (a, lo, hi) => { let b = lo; for (let i = lo; i <= hi; i++) if (a[i] < a[b]) b = i; return b; };
   const e = Math.min(4, Math.floor(n / 10));
@@ -430,12 +537,17 @@ function detectPhases(F) {
   if (top <= s85 || top >= imp0) throw new Error('백스윙 탑을 찾지 못했습니다');
   const imp = argmax(wy, top, hi);
   const rise = wy[imp] - wy[top];
+  // hands often pause at the top: use the middle of that pause, not a noisy single minimum
+  let pa = top, pb = top; const thr = wy[top] + 0.03 * rise;
+  while (pa > 0 && wy[pa - 1] <= thr) pa--;
+  while (pb < imp - 1 && wy[pb + 1] <= thr) pb++;
+  const tm = (t[pa] + t[pb]) / 2; let topM = pa; for (let j = pa; j <= pb; j++) if (Math.abs(t[j] - tm) < Math.abs(t[topM] - tm)) topM = j;
   const w0 = Math.max(0, s85 - (top - s85));
   let low = -Infinity; for (let j = w0; j < top; j++) low = Math.max(low, wy[j]);
   let tk = w0; for (let j = w0; j < top; j++) if (wy[j] >= low - 0.04 * rise) tk = j;
   const win = Math.min(n - 1, Math.round(imp + 1.6 * (imp - tk)));
   const fin = argmin(wy, imp, win);
-  return { addr: tk, top, imp, fin, wy, sp };
+  return { addr: tk, top: topM, imp, fin, wy, sp };
 }
 
 /* ================= metrics ================= */
@@ -563,7 +675,8 @@ async function grabFrame(t, sc = 1) {
 
 async function renderResult() {
   const J = S.J, M = S.M, R = REFS[S.refKey];
-  $('#resMeta').textContent = `${R.label} 기준 · ${S.source} · 분석 ${S.F.length}프레임 / ${S.duration.toFixed(1)}초`;
+  const T = S.timing || {};
+  $('#resMeta').textContent = `${R.label} 기준 · ${S.source} · 영상 ${S.duration.toFixed(1)}초 · 분석 ${T.total || '-'}초 (자세 읽기 ${T.read || '-'} · 정밀 ${T.fill || '-'} · ${T.ms || '-'}ms/장 · ${T.mode || '-'})`;
   $('#scoreNum').textContent = J.score;
   const arc = $('#ringArc'); arc.style.strokeDashoffset = 226 * (1 - J.score / 100);
   arc.style.stroke = J.score >= 75 ? 'var(--good)' : J.score >= 50 ? 'var(--warn)' : 'var(--bad)';
@@ -688,7 +801,7 @@ $('#updBtn').onclick = async () => {
 };
 
 /* debug / test hook */
-window.__GM = { REFS, detectPhases, computeMetrics, judge, prep, get S() { return S; },
+window.__GM = { get stepT() { return stepT; }, REFS, detectPhases, computeMetrics, judge, prep, get S() { return S; },
   makeRef(label, keys, useTempo) {
     S_W = S.W; S_H = S.H;
     const K = keys ? Object.fromEntries(Object.entries(keys).map(([k, t]) => [k, S.F.reduce((b, f, i) => Math.abs(f.t - t) < Math.abs(S.F[b].t - t) ? i : b, 0)])) : S.K;
